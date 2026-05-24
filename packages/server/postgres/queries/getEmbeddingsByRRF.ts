@@ -1,13 +1,18 @@
 import {GraphQLError} from 'graphql'
-import type {NotNull} from 'kysely'
 import {sql} from 'kysely'
 import {activeEmbeddingModelId} from '../../../embedder/activeEmbeddingModel'
 import {getEmbeddingsTableName} from '../../../embedder/getEmbeddingsTableName'
 import {getTSV} from '../../../embedder/getSupportedLanguages'
 import {inferLanguage} from '../../../embedder/inferLanguage'
+import {
+  getVectorStore,
+  matchAny,
+  matchValue,
+  rangeDate
+} from '../../../embedder/vectorStore/getVectorStore'
 import type {SearchTypeEnum} from '../../graphql/public/resolverTypes'
-import {cosineSimilarity, RRF, rank, tsHeadline, tsvSimilarity} from '../expressions'
 import getKysely from '../getKysely'
+import {mergeRRF, takeBestBy} from './rrfVectorSearchHelpers'
 
 interface Params {
   query: string
@@ -28,122 +33,145 @@ interface Params {
   type: Exclude<SearchTypeEnum, 'page'>
 }
 
+type MetadataSearchRow = {
+  id: number
+  embeddingsMetadataId: number
+  chunkNumber: number | null
+  refId: string
+  embedText: string | null
+  fullText: string | null
+}
+
+type MetadataVectorPayload = {
+  embeddingsMetadataId: number
+  objectType: string
+  teamId: string
+  refId: string
+  refUpdatedAt: string
+  chunkNumber: number | null
+}
+
+const SNIPPET_OPTIONS =
+  'StartSel=<b>, StopSel=</b>, MaxWords=35, MaxFragments=10, FragmentDelimiter=$!$'
+const MIN_RRF_SCORE = 0.004
+
 export const getEmbeddingsByRRF = async (params: Params) => {
   const {query, queryVector, first, after, dateRange, teamIds, alpha, k, type} = params
-  const pg = getKysely()
+  const pg = getKysely() as any
   const tableName = getEmbeddingsTableName(activeEmbeddingModelId)
   if (!tableName) {
-    throw new GraphQLError('No embeddings pages table found')
+    throw new GraphQLError('No embeddings table found')
   }
   const language = inferLanguage(query) || 'en'
   const tsvLanguage = getTSV(language) || 'english'
+  const webQuery = sql<string>`websearch_to_tsquery(${tsvLanguage}, ${query})`
 
-  const MIN_RRF_SCORE = 0.004
+  const keywordRows = (await pg
+    .selectFrom('EmbeddingsMetadata')
+    .innerJoin(tableName, 'EmbeddingsMetadata.id', `${tableName}.embeddingsMetadataId`)
+    .where('EmbeddingsMetadata.objectType', '=', type)
+    .where('teamId', 'in', teamIds)
+    .$if(!!dateRange, (qb: any) =>
+      qb.where((eb: any) => eb.between('refUpdatedAt', dateRange!.startAt, dateRange!.endAt))
+    )
+    .$if(!!after, (qb: any) =>
+      qb.where('EmbeddingsMetadata.id', 'not in', after!.afterIds as number[])
+    )
+    .where(sql<boolean>`${sql.ref(`${tableName}.tsv`)} @@ ${webQuery}`)
+    .select([
+      `${tableName}.id as id`,
+      `${tableName}.embeddingsMetadataId as embeddingsMetadataId`,
+      `${tableName}.chunkNumber as chunkNumber`,
+      `${tableName}.embedText as embedText`,
+      'EmbeddingsMetadata.refId as refId',
+      'EmbeddingsMetadata.fullText as fullText'
+    ])
+    .select(
+      sql<number>`ts_rank_cd(${sql.ref(`${tableName}.tsv`)}, ${webQuery}, 8)`.as('k_similarity')
+    )
+    .orderBy('k_similarity', 'desc')
+    .limit(first + 100)
+    .execute()) as (MetadataSearchRow & {k_similarity: number})[]
 
-  const results = await pg
-    .with('Model', (qb) =>
-      qb
-        .selectFrom('EmbeddingsMetadata')
-        .innerJoin(tableName, 'EmbeddingsMetadata.id', `${tableName}.embeddingsMetadataId`)
-        .where('EmbeddingsMetadata.objectType', '=', type)
-        .where('teamId', 'in', teamIds)
-        .$if(!!dateRange, (qb) =>
-          qb
-            // we don't update discussion topics, so we only use refUpdatedAt
-            .where((eb) => eb.between('refUpdatedAt', dateRange!.startAt, dateRange!.endAt))
+  const vectorFilter = {
+    must: [matchValue('objectType', type), matchAny('teamId', teamIds)],
+    must_not: after ? [matchAny('embeddingsMetadataId', after.afterIds as number[])] : undefined
+  } as Record<string, unknown>
+  if (dateRange) {
+    ;(vectorFilter.must as unknown[]).push(
+      rangeDate('refUpdatedAt', dateRange.startAt, dateRange.endAt)
+    )
+  }
+
+  const vectorResults = await getVectorStore().search<MetadataVectorPayload>(tableName, {
+    vector: queryVector,
+    limit: first + 100,
+    filter: vectorFilter
+  })
+  const vectorIds = vectorResults.map(({id}) => Number(id)).filter(Number.isFinite)
+  const vectorScoresById = new Map(vectorResults.map(({id, score}) => [Number(id), score]))
+  const vectorRows = vectorIds.length
+    ? ((
+        (await pg
+          .selectFrom(tableName)
+          .innerJoin(
+            'EmbeddingsMetadata',
+            'EmbeddingsMetadata.id',
+            `${tableName}.embeddingsMetadataId`
+          )
+          .where('EmbeddingsMetadata.objectType', '=', type)
+          .where('teamId', 'in', teamIds)
+          .where(`${tableName}.id`, 'in', vectorIds)
+          .$if(!!dateRange, (qb: any) =>
+            qb.where((eb: any) => eb.between('refUpdatedAt', dateRange!.startAt, dateRange!.endAt))
+          )
+          .$if(!!after, (qb: any) =>
+            qb.where('EmbeddingsMetadata.id', 'not in', after!.afterIds as number[])
+          )
+          .select([
+            `${tableName}.id as id`,
+            `${tableName}.embeddingsMetadataId as embeddingsMetadataId`,
+            `${tableName}.chunkNumber as chunkNumber`,
+            `${tableName}.embedText as embedText`,
+            'EmbeddingsMetadata.refId as refId',
+            'EmbeddingsMetadata.fullText as fullText'
+          ])
+          .execute()) as MetadataSearchRow[]
+      ).map((row) => ({
+        ...row,
+        v_similarity: vectorScoresById.get(row.id) || 0
+      })) as (MetadataSearchRow & {v_similarity: number})[])
+    : []
+
+  const mergedRows = mergeRRF(keywordRows, vectorRows, alpha, k).filter(
+    ({score}) => score > MIN_RRF_SCORE
+  )
+  const results = takeBestBy(mergedRows, ({embeddingsMetadataId}) => embeddingsMetadataId).slice(
+    0,
+    first
+  )
+  const resultIds = results.map(({id}) => id)
+  const snippetRows = resultIds.length
+    ? ((await pg
+        .selectFrom(tableName)
+        .innerJoin(
+          'EmbeddingsMetadata',
+          'EmbeddingsMetadata.id',
+          `${tableName}.embeddingsMetadataId`
         )
-        .selectAll(tableName)
-        .select(['refId', 'fullText'])
-        .select(sql<string>`websearch_to_tsquery(${tsvLanguage}, ${query})`.as('webQuery'))
-    )
-    .with('VectorSimilarity', (pg) =>
-      pg
-        .selectFrom('Model')
-        .selectAll('Model')
-        .select(({eb}) => cosineSimilarity(eb, 'embedding', queryVector).as('v_similarity'))
-        .$if(!!after, (qb) =>
-          qb.where('embeddingsMetadataId', 'not in', after!.afterIds as number[])
+        .where(`${tableName}.id`, 'in', resultIds)
+        .select(`${tableName}.id as id`)
+        .select(
+          sql<string>`ts_headline(${tsvLanguage}, COALESCE(${sql.ref(
+            `${tableName}.embedText`
+          )}, ${sql.ref('EmbeddingsMetadata.fullText')}, ''), ${webQuery}, ${SNIPPET_OPTIONS})`.as(
+            'snippet'
+          )
         )
-        .orderBy('v_similarity', 'desc')
-        .limit(first + 100)
-    )
-    .with('VectorRank', (qb) =>
-      qb
-        .selectFrom('VectorSimilarity')
-        .selectAll('VectorSimilarity')
-        .select(({eb}) => rank(eb, 'v_similarity').as('v_rank'))
-        .$if(!!after, (qb) => qb.where('v_similarity', '<', after!.maxScore))
-    )
-    .with('KeywordSimilarity', (qb) =>
-      qb
-        .selectFrom('Model')
-        .selectAll('Model')
-        .select((eb) => [tsvSimilarity(eb, 'tsv', 'Model.webQuery').as('k_similarity')])
-        // Always do a where match, since that can be completed in the GIN index
-        .whereRef('tsv', '@@', 'Model.webQuery')
-        .$if(!!after, (qb) =>
-          qb.where('embeddingsMetadataId', 'not in', after!.afterIds as number[])
-        )
-        .orderBy('k_similarity', 'desc')
-        .limit(first + 100)
-    )
-    .with('KeywordRank', (qb) =>
-      qb
-        .selectFrom('KeywordSimilarity')
-        .selectAll('KeywordSimilarity')
-        .select(({eb}) => [
-          rank(eb, 'k_similarity').as('k_rank')
-          // This is different from the Pages embeddings, since embedText is sometimes null here
-          // fn
-          //   .coalesce('KeywordSimilarity.embedText', 'fullText')
-          //   .as('embedText')
-        ])
-        .$if(!!after, (qb) => qb.where('k_similarity', '<', after!.maxScore))
-    )
-    .with('RRF', (qb) =>
-      qb
-        .selectFrom('VectorRank')
-        .fullJoin('KeywordRank', 'VectorRank.id', 'KeywordRank.id')
-        .select(({eb, fn}) => [
-          fn.coalesce('VectorRank.id', 'KeywordRank.id').as('id'),
-          fn
-            .coalesce('VectorRank.embeddingsMetadataId', 'KeywordRank.embeddingsMetadataId')
-            .as('embeddingsMetadataId'),
-          fn.coalesce('VectorRank.chunkNumber', 'KeywordRank.chunkNumber').as('chunkNumber'),
-          fn.coalesce('VectorRank.refId', 'KeywordRank.refId').as('refId'),
-          'k_rank',
-          'v_rank',
-          'k_similarity',
-          'v_similarity',
-          fn.coalesce('KeywordRank.embedText', 'KeywordRank.fullText').as('embedText'),
-          'KeywordRank.webQuery',
-          RRF(eb, 'v_rank', 'k_rank', alpha, k).as('score')
-        ])
-    )
-    .with('ChunkMax', (qc) =>
-      qc
-        .selectFrom('RRF')
-        .selectAll()
-        .distinctOn('embeddingsMetadataId')
-        .orderBy('embeddingsMetadataId')
-        .orderBy('score', 'desc')
-    )
-    .selectFrom('ChunkMax')
-    .selectAll()
-    .select((eb) =>
-      tsHeadline(eb, tsvLanguage, 'ChunkMax.embedText', 'webQuery', {
-        StartSel: '<b>',
-        StopSel: '</b>',
-        MaxWords: 35,
-        MaxFragments: 10,
-        FragmentDelimiter: '$!$'
-      }).as('snippet')
-    )
-    .$narrowType<{embeddingsMetadataId: NotNull; refId: NotNull}>()
-    .orderBy('score', 'desc')
-    .where('score', '>', MIN_RRF_SCORE)
-    .limit(first)
-    .execute()
+        .execute()) as {id: number; snippet: string | null}[])
+    : []
+  const snippetsById = new Map(snippetRows.map(({id, snippet}) => [id, snippet]))
+
   return {
     pageInfo: {
       hasNextPage: results.length > 0,
@@ -159,17 +187,17 @@ export const getEmbeddingsByRRF = async (params: Params) => {
       ),
       startCursor: null
     },
-    edges: results.map((pr) => ({
+    edges: results.map((result) => ({
       nodeTypeName: type,
-      nodeId: pr.refId,
+      nodeId: result.refId,
       score: {
-        keyword: pr.k_similarity || 0,
-        vector: pr.v_similarity || 0,
-        vectorRank: pr.v_rank,
-        keywordRank: pr.k_rank,
-        combined: pr.score
+        keyword: result.k_similarity || 0,
+        vector: result.v_similarity || 0,
+        vectorRank: result.v_rank,
+        keywordRank: result.k_rank,
+        combined: result.score
       },
-      snippets: pr.snippet?.split('$!$') ?? []
+      snippets: snippetsById.get(result.id)?.split('$!$') ?? []
     }))
   }
 }

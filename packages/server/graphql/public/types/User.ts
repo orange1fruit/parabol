@@ -17,7 +17,7 @@ import {
 import groupReflections from '../../../../client/utils/smartGroup/groupReflections'
 import {activeEmbeddingModelId} from '../../../../embedder/activeEmbeddingModel'
 import {getEmbeddingsTableName} from '../../../../embedder/getEmbeddingsTableName'
-import {numberVectorToString} from '../../../../embedder/indexing/numberVectorToString'
+import {getVectorStore, matchAny, matchValue} from '../../../../embedder/vectorStore/getVectorStore'
 import type MeetingTemplate from '../../../database/types/MeetingTemplate'
 import getKysely from '../../../postgres/getKysely'
 import {
@@ -678,7 +678,9 @@ const User: ReqResolvers<'User'> = {
         ? user.tms
         : user.tms.filter((teamId: string) => authToken.tms.includes(teamId))
 
-    const organizationUsers = await dataLoader.get('organizationUsersByUserId').load(viewerId)
+    const organizationUsers = (await dataLoader
+      .get('organizationUsersByUserId')
+      .load(viewerId)) as {orgId: string}[]
     const userOrgIds = organizationUsers.map(({orgId}) => orgId)
     const availableOrgIds = ['aGhostOrg', ...userOrgIds]
     const [parabolActivities, ...userActivities] = await Promise.all(
@@ -747,10 +749,16 @@ const User: ReqResolvers<'User'> = {
         ? user.tms
         : user.tms.filter((teamId: string) => authToken.tms.includes(teamId))
 
-    const organizationUsers = await dataLoader.get('organizationUsersByUserId').load(viewerId)
+    const organizationUsers = (await dataLoader
+      .get('organizationUsersByUserId')
+      .load(viewerId)) as {orgId: string}[]
     const userOrgIds = organizationUsers.map(({orgId}) => orgId)
 
-    const allOrgTeams = (await dataLoader.get('teamsByOrgIds').loadMany(userOrgIds))
+    const allOrgTeams = (
+      (await dataLoader.get('teamsByOrgIds').loadMany(userOrgIds)) as {
+        id: string
+      }[][]
+    )
       .filter(isValid)
       .flat()
     // all team ids which could have accessible templates
@@ -764,46 +772,38 @@ const User: ReqResolvers<'User'> = {
     })
     if (!vector || vector instanceof Error) return []
 
-    const pg = getKysely()
+    const pg = getKysely() as any
     const tableName = getEmbeddingsTableName(activeEmbeddingModelId)
-    const similarEmbeddings = await pg
-      .with('Model', (qc) =>
-        qc
-          .selectFrom(tableName)
+    const pgTableName = tableName as any
+    const vectorResults = await getVectorStore().search<{refId: string}>(tableName, {
+      vector,
+      limit: 100,
+      scoreThreshold: SIMILARITY_THRESHOLD,
+      filter: {
+        must: [matchValue('objectType', 'meetingTemplate'), matchAny('teamId', allTeamIds)]
+      }
+    })
+    const vectorIds = vectorResults.map(({id}) => Number(id)).filter(Number.isFinite)
+    const refRows = vectorIds.length
+      ? ((await pg
+          .selectFrom(pgTableName)
           .innerJoin(
             'EmbeddingsMetadata',
             'EmbeddingsMetadata.id',
             `${tableName}.embeddingsMetadataId`
           )
-          .select([`${tableName}.id`, 'embeddingsMetadataId', 'embedding', 'refId'])
-          .where('objectType', '=', 'meetingTemplate')
-          .where('teamId', 'in', allTeamIds)
-      )
-      .with('CosineSimilarity', (pg) =>
-        pg
-          .selectFrom(['Model'])
-          .select(({eb, val, parens, ref}) => [
-            ref('Model.id').as('embeddingId'),
-            ref('Model.embeddingsMetadataId').as('embeddingsMetadataId'),
-            ref('Model.refId').as('refId'),
-            eb(
-              val(1),
-              '-',
-              parens('Model.embedding' as any, '<=>' as any, numberVectorToString(vector))
-            ).as('similarity')
-          ])
-      )
-      .selectFrom('CosineSimilarity')
-      .select(['embeddingId', 'similarity', 'embeddingsMetadataId', 'refId'])
-      .where('similarity', '>=', SIMILARITY_THRESHOLD)
-      .orderBy('similarity', 'desc')
-      .execute()
-
-    const aiActivityIds = similarEmbeddings.map(({refId}) => refId)
+          .select([`${tableName}.id as id`, 'EmbeddingsMetadata.refId as refId'])
+          .where(`${tableName}.id`, 'in', vectorIds)
+          .execute()) as {id: number; refId: string}[])
+      : []
+    const scoreById = new Map(vectorResults.map(({id, score}) => [Number(id), score]))
+    const aiActivityIds = refRows
+      .sort((a, b) => (scoreById.get(b.id) || 0) - (scoreById.get(a.id) || 0))
+      .map(({refId}) => refId)
 
     // TODO filter out seasonal templates
     const activities = await dataLoader.get('meetingTemplates').loadMany(aiActivityIds)
-    const accessibleActivities = activities.filter(isValid).filter((activity) => {
+    const accessibleActivities = activities.filter(isValid).filter((activity: MeetingTemplate) => {
       return activity.scope !== 'TEAM' || teamIds.includes(activity.teamId)
     })
     return accessibleActivities

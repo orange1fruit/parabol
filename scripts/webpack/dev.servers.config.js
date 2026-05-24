@@ -33,7 +33,7 @@ module.exports = [
       embedder: [
         DOTENV,
         INIT_PUBLIC_PATH,
-        // make sure all the extensions (pgvector) exist & are updated
+        // make sure optional Postgres extensions are available when enabled
         path.join(PROJECT_ROOT, 'scripts/toolboxSrc/pgEnsureExtensions.ts'),
         path.join(EMBEDDER_ROOT, 'embedder.ts')
       ]

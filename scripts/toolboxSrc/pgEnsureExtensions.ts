@@ -4,7 +4,10 @@ import {Logger} from '../../packages/server/utils/Logger'
 
 export const pgEnsureExtensions = async () => {
   Logger.log('🔩 Postgres Extension Checks Started')
-  if (process.env.POSTGRES_USE_PGVECTOR === 'true') {
+  if (
+    process.env.POSTGRES_USE_PGVECTOR === 'true' &&
+    process.env.VECTOR_STORE_PROVIDER !== 'qdrant'
+  ) {
     Logger.log('   pgvector')
     const pg = getKysely()
     // Ensure the desired version is available in ironbank, AWS, and GCP
@@ -13,7 +16,7 @@ export const pgEnsureExtensions = async () => {
     ALTER EXTENSION vector UPDATE;
     `.execute(pg)
   } else {
-    Logger.log('   pgvector: skipping check (POSTGRES_USE_PGVECTOR !== true)')
+    Logger.log('   pgvector: skipping check')
   }
   Logger.log('🔩 Postgres Extension Checks Completed')
 }

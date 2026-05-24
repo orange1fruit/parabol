@@ -1,6 +1,5 @@
 import {type ExpressionBuilder, type StringReference, sql} from 'kysely'
 import {type TSVLanguage} from '../../embedder/getSupportedLanguages'
-import numberVectorToString from '../../embedder/indexing/numberVectorToString'
 
 export function RRF<DB, TB extends keyof DB>(
   eb: ExpressionBuilder<DB, TB>,
@@ -11,14 +10,6 @@ export function RRF<DB, TB extends keyof DB>(
 ) {
   return sql<number>`
       (${1 - alpha} * coalesce(1.0 / (${k} + ${eb.ref(vRankCol)}), 0.0)) + (${alpha} * coalesce(1.0 / (${k} + ${eb.ref(kRankCol)}), 0.0))`
-}
-
-export function cosineSimilarity<DB, TB extends keyof DB>(
-  eb: ExpressionBuilder<DB, TB>,
-  column: StringReference<DB, TB>,
-  vector: Float32Array | number[]
-) {
-  return sql<number>`1 - (${eb.ref(column)} <=> ${numberVectorToString(vector)})`
 }
 
 export function tsvSimilarity<DB, TB extends keyof DB>(
@@ -63,12 +54,4 @@ export function rank<DB, TB extends keyof DB>(
   column: StringReference<DB, TB>
 ) {
   return sql<number>`row_number() over(order by ${eb.ref(column)} desc)::int`
-}
-
-export function cosineDistance<DB, TB extends keyof DB>(
-  eb: ExpressionBuilder<DB, TB>,
-  column: StringReference<DB, TB>,
-  vector: Float32Array | number[]
-) {
-  return sql<number>`${eb.ref(column)} <=> ${numberVectorToString(vector)}`
 }

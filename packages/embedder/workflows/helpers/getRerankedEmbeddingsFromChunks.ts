@@ -1,7 +1,6 @@
-import getKysely from '../../../server/postgres/getKysely'
 import type {AbstractEmbeddingsModel} from '../../ai_models/AbstractEmbeddingsModel'
-import numberVectorToString from '../../indexing/numberVectorToString'
 import {JobQueueError} from '../../JobQueueError'
+import {getVectorStore, hasIds} from '../../vectorStore/getVectorStore'
 
 /*
  * Overview on how we find related discussions:
@@ -37,7 +36,6 @@ export const getRerankedEmbeddingsFromChunks = async (
   similarEmbeddings: SimilarEmbedding[],
   embeddingModel: AbstractEmbeddingsModel
 ) => {
-  const pg = getKysely()
   const RERANK_THRESHOLD = 0.7
   const RERANK_MULTIPLE = 3
   const similarEmbeddingIds = similarEmbeddings.map((e) => e.embeddingId)
@@ -48,19 +46,16 @@ export const getRerankedEmbeddingsFromChunks = async (
       if (embeddingVector instanceof Error) {
         return new JobQueueError(`unable to get embeddings: ${embeddingVector.message}`, true)
       }
-      const embeddingVectorStr = numberVectorToString(embeddingVector)
-      const embeddingsWithSimilarities = await pg
-        .selectFrom(embeddingModel.tableName)
-        .select(({eb, val, parens}) => [
-          'id as embeddingId',
-          eb(val(1), '-', parens('embedding' as any, '<=>' as any, embeddingVectorStr)).as(
-            'rerankSimilarity'
-          )
-        ])
-        .where('id', 'in', similarEmbeddingIds)
-        .execute()
+      const embeddingsWithSimilarities = await getVectorStore().search(embeddingModel.tableName, {
+        vector: embeddingVector,
+        limit: similarEmbeddingIds.length,
+        filter: {
+          must: [hasIds(similarEmbeddingIds)]
+        }
+      })
       embeddingsWithSimilarities.forEach((e) => {
-        const {embeddingId, rerankSimilarity} = e
+        const embeddingId = Number(e.id)
+        const rerankSimilarity = e.score
         const similarDiscussion = similarEmbeddings.find((se) => se.embeddingId === embeddingId)!
         const weightedSimilarity = Math.min(
           // Limit the upper bound to 0.999..

@@ -5,9 +5,12 @@ import type {ModelId} from '../ai_models/modelIdDefinitions'
 import type {JobQueueStepRun, ParentJob} from '../custom'
 import {getTSV} from '../getSupportedLanguages'
 import {createEmbeddingTextFrom, isEmbeddingOutdated} from '../indexing/createEmbeddingTextFrom'
-import numberVectorToString from '../indexing/numberVectorToString'
 import {JobQueueError} from '../JobQueueError'
+import {getVectorStore} from '../vectorStore/getVectorStore'
 import type {getSimilarRetroTopics} from './getSimilarRetroTopics'
+
+const toPayloadDate = (date: Date | string) =>
+  (date instanceof Date ? date : new Date(date)).toISOString()
 
 export const embedMetadata: JobQueueStepRun<
   {
@@ -22,7 +25,7 @@ export const embedMetadata: JobQueueStepRun<
   const {embeddingsMetadataId, modelId, forceBuildText} = data
   const modelManager = getModelManager()
 
-  const metadata = await dataLoader.get('embeddingsMetadata').load(embeddingsMetadataId)
+  const metadata = (await dataLoader.get('embeddingsMetadata').load(embeddingsMetadataId)) as any
 
   if (!metadata) return new JobQueueError(`Invalid embeddingsMetadataId: ${embeddingsMetadataId}`)
 
@@ -69,6 +72,7 @@ export const embedMetadata: JobQueueStepRun<
   }
   // Cannot use summarization strategy if generation model has same context length as embedding model
   // We must split the text & not tokens because BERT tokenizer is not trained for linebreaks e.g. \n\n
+  const upsertedPointIds: number[] = []
   const errors = await Promise.all(
     chunks.map(async (chunk, chunkNumber) => {
       const embeddingVector = await embeddingModel.getEmbedding(chunk)
@@ -77,28 +81,57 @@ export const embedMetadata: JobQueueStepRun<
           forceBuildText: true
         })
       }
-      await pg
+      const pgTableName = embeddingModel.tableName as any
+      const [chunkRow] = (await pg
         // cast to any because these types won't be available in CI
-        .insertInto(embeddingModel.tableName)
+        .insertInto(pgTableName)
         .values({
           // TODO is the extra space of a null embedText really worth it?!
           embedText: chunks.length > 1 ? chunk : null,
           tsv: sql<string>`to_tsvector('${sql.raw(tsvLanguage)}', ${chunk})`,
-          embedding: numberVectorToString(embeddingVector),
           embeddingsMetadataId,
           chunkNumber: chunks.length > 1 ? chunkNumber : null
         })
         .onConflict((oc) =>
-          oc.columns(['embeddingsMetadataId', 'chunkNumber']).doUpdateSet((eb) => ({
+          oc.columns(['embeddingsMetadataId', 'chunkNumber'] as any).doUpdateSet((eb) => ({
             embedText: eb.ref('excluded.embedText'),
-            embedding: eb.ref('excluded.embedding')
+            tsv: eb.ref('excluded.tsv')
           }))
         )
-        .execute()
+        .returning('id' as any)
+        .execute()) as {id: number}[]
+      await getVectorStore().upsertPoint(embeddingModel.tableName, {
+        id: chunkRow!.id,
+        vector: embeddingVector,
+        payload: {
+          modelId,
+          embeddingsMetadataId,
+          objectType: metadata.objectType,
+          teamId: metadata.teamId,
+          refId: metadata.refId,
+          refUpdatedAt: toPayloadDate(metadata.refUpdatedAt),
+          chunkNumber: chunks.length > 1 ? chunkNumber : null
+        }
+      })
+      upsertedPointIds.push(chunkRow!.id)
       return undefined
     })
   )
   const firstError = errors.find((error) => error instanceof JobQueueError)
+  if (!firstError && upsertedPointIds.length > 0) {
+    const pgTableName = embeddingModel.tableName as any
+    const staleRows = (await pg
+      .selectFrom(pgTableName)
+      .select('id' as any)
+      .where('embeddingsMetadataId', '=', embeddingsMetadataId)
+      .where('id', 'not in', upsertedPointIds)
+      .execute()) as {id: number}[]
+    const stalePointIds = staleRows.map(({id}) => id)
+    if (stalePointIds.length > 0) {
+      await pg.deleteFrom(pgTableName).where('id', 'in', stalePointIds).execute()
+      await getVectorStore().deletePoints(embeddingModel.tableName, stalePointIds)
+    }
+  }
   // Logger.log(`Embedded ${embeddingsMetadataId} -> ${model}`)
   return firstError || data
 }

@@ -9,10 +9,13 @@ import getModelManager from '../ai_models/ModelManager'
 import type {ModelId} from '../ai_models/modelIdDefinitions'
 import type {JobQueueStepRun} from '../custom'
 import {getTSV, type TSVLanguage} from '../getSupportedLanguages'
-import {numberVectorToString} from '../indexing/numberVectorToString'
 import {inferLanguage} from '../inferLanguage'
 import {JobQueueError} from '../JobQueueError'
 import {TipTapChunker} from '../TipTapChunker'
+import {getVectorStore} from '../vectorStore/getVectorStore'
+
+const toPayloadDate = (date: Date | string) =>
+  (date instanceof Date ? date : new Date(date)).toISOString()
 
 export interface EmbedPageData {
   pageId: number
@@ -36,26 +39,25 @@ export const embedPage: JobQueueStepRun<EmbedPageData> = async (context) => {
     return new JobQueueError(`embedding model ${modelId} not available`)
   }
   const pg = getKysely()
-  const [page, existingChunks] = await Promise.all([
+  const pagesTableName = embeddingModel.pagesTableName as any
+  const [page, existingChunks] = (await Promise.all([
     pg.selectFrom('Page').select(['yDoc', 'updatedAt']).where('id', '=', pageId).executeTakeFirst(),
     pg
-      .selectFrom(embeddingModel.pagesTableName)
-      .select(['chunkNumber', 'embedText', 'pageUpdatedAt'])
+      .selectFrom(pagesTableName)
+      .select(['id', 'chunkNumber', 'embedText', 'pageUpdatedAt'] as any)
       .where('pageId', '=', pageId)
       .orderBy('chunkNumber', 'asc')
       .execute()
-  ])
+  ])) as [
+    {yDoc: Uint8Array | null; updatedAt: Date},
+    {id: number; chunkNumber: number | null; embedText: string; pageUpdatedAt: Date}[]
+  ]
 
   if (!page) {
     return new JobQueueError(`pageId ${pageId} was deleted`)
   }
   if (!page.yDoc) {
     return new JobQueueError(`pageId ${pageId} has no yDoc`)
-  }
-
-  const firstExistingChunk = existingChunks[0]
-  if (firstExistingChunk && firstExistingChunk.pageUpdatedAt === page.updatedAt) {
-    return new JobQueueError(`pageId ${pageId} embedding is already current`)
   }
 
   const yDoc = new Doc()
@@ -70,13 +72,9 @@ export const embedPage: JobQueueStepRun<EmbedPageData> = async (context) => {
   }
   const chunker = new TipTapChunker({language})
   const chunks = chunker.chunk(content)
-  const updatedChunks = chunks.filter((chunk, idx) => {
-    const oldEmbeding = existingChunks[idx]
-    const isIdentical = oldEmbeding?.embedText === chunk.text
-    return !isIdentical
-  })
+  const updatedChunks = chunks.map((chunk, chunkNumber) => ({chunk, chunkNumber}))
   const errors = await Promise.all(
-    updatedChunks.map(async (chunk, chunkNumber) => {
+    updatedChunks.map(async ({chunk, chunkNumber}) => {
       const {text, globalTitle, headingPath, embeddingText} = chunk
       const embeddingVector = await embeddingModel.getEmbedding(embeddingText)
       if (embeddingVector instanceof Error) {
@@ -85,9 +83,9 @@ export const embedPage: JobQueueStepRun<EmbedPageData> = async (context) => {
         )
       }
       try {
-        await pg
-          .insertInto(embeddingModel.pagesTableName)
-          .columns(['embedText', 'tsv', 'embedding', 'pageId', 'chunkNumber', 'pageUpdatedAt'])
+        const [chunkRow] = (await pg
+          .insertInto(pagesTableName)
+          .columns(['embedText', 'tsv', 'pageId', 'chunkNumber', 'pageUpdatedAt'] as any)
           .expression((eb) =>
             eb
               // to avoid passing in chunk twice, we pass it in here, and reference it as val twice below
@@ -95,7 +93,6 @@ export const embedPage: JobQueueStepRun<EmbedPageData> = async (context) => {
               .select([
                 sql<string>`val`.as('val'),
                 weightedTsvector(tsvLanguage, globalTitle, headingPath.join(' '), text).as('tsv'),
-                sql<string>`${numberVectorToString(embeddingVector)}`.as('embedding'),
                 sql<number>`${pageId}`.as('pageId'),
                 sql<number>`${chunkNumber}`.as('chunkNumber'),
                 // This acts as a version # so we can make sure the embedding is for the most recent page
@@ -105,14 +102,24 @@ export const embedPage: JobQueueStepRun<EmbedPageData> = async (context) => {
               ])
           )
           .onConflict((oc) =>
-            oc.columns(['pageId', 'chunkNumber']).doUpdateSet((eb) => ({
+            oc.columns(['pageId', 'chunkNumber'] as any).doUpdateSet((eb) => ({
               embedText: eb.ref('excluded.embedText'),
               tsv: eb.ref('excluded.tsv'),
-              embedding: eb.ref('excluded.embedding'),
               pageUpdatedAt: eb.ref('excluded.pageUpdatedAt')
             }))
           )
-          .execute()
+          .returning('id' as any)
+          .execute()) as {id: number}[]
+        await getVectorStore().upsertPoint(embeddingModel.pagesTableName, {
+          id: chunkRow!.id,
+          vector: embeddingVector,
+          payload: {
+            modelId,
+            pageId,
+            pageUpdatedAt: toPayloadDate(page.updatedAt),
+            chunkNumber
+          }
+        })
       } catch (e) {
         return new JobQueueError(e as Error)
       }
@@ -123,11 +130,13 @@ export const embedPage: JobQueueStepRun<EmbedPageData> = async (context) => {
   const existingChunkCount = existingChunks?.length ?? 0
   const deleteOldChunks = chunks.length < existingChunkCount && !firstError
   if (deleteOldChunks) {
+    const oldChunkIds = existingChunks.slice(chunks.length).map(({id}) => id)
     await pg
-      .deleteFrom(embeddingModel.pagesTableName)
+      .deleteFrom(pagesTableName)
       .where('pageId', '=', pageId)
       .where('chunkNumber', '>', chunks.length - 1)
       .execute()
+    await getVectorStore().deletePoints(embeddingModel.pagesTableName, oldChunkIds)
   }
   return firstError || data
 }

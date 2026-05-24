@@ -22,6 +22,7 @@
     "openapi-fetch": "^0.10.0"
   },
   "dependencies": {
+    "@qdrant/js-client-rest": "^1.18.0",
     "franc-min": "^6.2.0"
   }
 }

@@ -11,13 +11,13 @@ use cases. It does so by:
 5. New jobs to add metadata are sent via valkey streams from the GQL Executor
 6. If embedding fails, the application increments the `retryCount` and increases the `retryAfter` if a retry is desired
 7. If a job gets stalled, a process that runs every 5 minutes will look for jobs older than 5 minutes and reset them to `queued`
+8. Chunk metadata and full-text search vectors stay in Postgres, while embedding vectors are stored in Qdrant
 
 ## Prerequisites
 
-The Embedder service depends on pgvector being available in Postgres.
-
-The predeploy script checks for an environment variable
-`POSTGRES_USE_PGVECTOR=true` to enable this extension in production.
+The Embedder service depends on Qdrant being available as the vector store.
+Postgres is still used for embedding metadata, job queues, RBAC checks, and
+full-text search. pgvector is not required when `VECTOR_STORE_PROVIDER=qdrant`.
 
 ## Configuration
 
@@ -31,11 +31,26 @@ environment variables, here given with example configuration:
 - `AI_EMBEDDING_MODELS`: JSON configuration for which embedding models
   are enabled. Each model in the array will be instantiated by
   `ai_models/ModelManager`. Each model instance will have its own
-  database table created for it (if it does not exist already) used
-  to store calculated vectors. See `ai_models/ModelManager` for
+  Qdrant collection and Postgres chunk table created for it (if they do
+  not exist already) used to store calculated vectors and full-text data.
+  See `ai_models/ModelManager` for
   which configurations are supported.
 
   See .env.example
+
+- `VECTOR_STORE_PROVIDER`: Vector store backend. Use `qdrant`.
+
+`VECTOR_STORE_PROVIDER='qdrant'`
+
+- `QDRANT_URL`: Qdrant REST endpoint.
+
+`QDRANT_URL='http://localhost:6333'`
+
+- `QDRANT_API_KEY`: Optional Qdrant API key.
+
+- `QDRANT_COLLECTION_PREFIX`: Prefix for Parabol-managed Qdrant collections.
+
+`QDRANT_COLLECTION_PREFIX='parabol'`
 
 - `AI_GENERATION_MODELS`: JSON configuration for which AI generation
   models (i.e. GPTS are enabled). These models are used for summarization
