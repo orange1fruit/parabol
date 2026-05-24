@@ -20,6 +20,18 @@ docker compose -f docker/stacks/containerized-no-ai/docker-compose.yml up -d web
 
 The app listens on `http://localhost:3000`.
 
+## SMTP through Yandex
+
+The default stack uses `MAIL_PROVIDER=debug`, so emails are written to files inside the container. To send real mail through Yandex SMTP, generate a local ignored env file from macOS Keychain:
+
+```bash
+./docker/stacks/containerized-no-ai/generate-yandex-smtp-env.sh
+docker compose --env-file dev/mail.smtp.env -f docker/stacks/containerized-no-ai/docker-compose.yml up -d web
+docker compose -f docker/stacks/containerized-no-ai/docker-compose.yml logs --tail=120 web
+```
+
+The script reads the internet password item for `roman@kovenya.ru` from Keychain, writes `dev/mail.smtp.env`, and does not print the password or the full SMTP URL. Look for `SMTP Verification Complete` in the logs. After verification succeeds, set `MAIL_SMTP_DEBUG=false` in `dev/mail.smtp.env` to avoid startup SMTP probes.
+
 ## Kubernetes mapping
 
 - `web` maps to a Deployment and Service.

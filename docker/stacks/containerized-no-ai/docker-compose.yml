@@ -9,7 +9,10 @@ x-parabol-environment: &parabol-environment
   SERVER_SECRET: local_SERVER_SECRET_CHANGE_ME
   CDN_BASE_URL: ""
   FILE_STORE_PROVIDER: local
-  MAIL_PROVIDER: debug
+  MAIL_PROVIDER: ${MAIL_PROVIDER:-debug}
+  MAIL_FROM: ${MAIL_FROM:-}
+  MAIL_SMTP_URL: ${MAIL_SMTP_URL:-}
+  MAIL_SMTP_DEBUG: ${MAIL_SMTP_DEBUG:-false}
   POSTGRES_PASSWORD: parabol
   POSTGRES_USER: pgparaboladmin
   POSTGRES_DB: parabol-saas
