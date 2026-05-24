@@ -41,8 +41,10 @@ interface MessageToEmbedderRelatedDiscussions extends BaseMessageToEmbedder {
   data: RelatedDiscussionsJobData
 }
 
-const IS_EMBEDDER_ENALBED = !!parseInt(process.env.AI_EMBEDDER_WORKERS!)
 const SERVER_ID = process.env.SERVER_ID
+
+export const isEmbedderEnabled = () =>
+  !!activeEmbeddingModelId && !!parseInt(process.env.AI_EMBEDDER_WORKERS || '0')
 
 const jobTypeToKind = {
   'relatedDiscussions:start': 'relatedDiscussion',
@@ -65,7 +67,7 @@ export async function publishToEmbedder(
 ): Promise<undefined>
 export async function publishToEmbedder(
   payload: MessageToEmbedderUserQuery
-): Promise<Float32Array | Error>
+): Promise<Float32Array | Error | undefined>
 export async function publishToEmbedder(payload: MessageToEmbedderEmbedPage): Promise<undefined>
 export async function publishToEmbedder(payload: MessageToEmbedderEmbed): Promise<undefined>
 export async function publishToEmbedder(
@@ -75,7 +77,7 @@ export async function publishToEmbedder(
     | MessageToEmbedderEmbedPage
     | MessageToEmbedderEmbed
 ) {
-  if (!IS_EMBEDDER_ENALBED) return
+  if (!isEmbedderEnabled()) return
   const {jobType, userId, dataLoader, data} = payload
   const jobKind = jobTypeToKind[jobType]
   const priority = await getEmbedderJobPriority(jobKind, userId, 0, dataLoader)

@@ -37,7 +37,11 @@ import standardError from '../../../utils/standardError'
 import errorFilter from '../../errorFilter'
 import type {DataLoaderWorker} from '../../graphql'
 import isValid from '../../isValid'
-import {getUserQueryJobData, publishToEmbedder} from '../../mutations/helpers/publishToEmbedder'
+import {
+  getUserQueryJobData,
+  isEmbedderEnabled,
+  publishToEmbedder
+} from '../../mutations/helpers/publishToEmbedder'
 import connectionFromTasks from '../../queries/helpers/connectionFromTasks'
 import connectionFromTemplateArray from '../../queries/helpers/connectionFromTemplateArray'
 import {aiPrompts} from '../fields/aiPrompts'
@@ -742,6 +746,7 @@ const User: ReqResolvers<'User'> = {
   },
   templateSearch: async ({id: userId}, {search}, {authToken, dataLoader}) => {
     if (!search) return []
+    if (!isEmbedderEnabled()) return []
     const viewerId = getUserId(authToken)
     const user = await dataLoader.get('users').loadNonNull(userId)
     const teamIds =

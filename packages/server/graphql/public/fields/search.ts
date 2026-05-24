@@ -4,8 +4,22 @@ import {getEmbeddingsByRRF} from '../../../postgres/queries/getEmbeddingsByRRF'
 import {getPagesByRRF} from '../../../postgres/queries/getPagesByRRF'
 import {getUserId} from '../../../utils/authorization'
 import {CipherId} from '../../../utils/CipherId'
-import {getUserQueryJobData, publishToEmbedder} from '../../mutations/helpers/publishToEmbedder'
+import {
+  getUserQueryJobData,
+  isEmbedderEnabled,
+  publishToEmbedder
+} from '../../mutations/helpers/publishToEmbedder'
 import type {SearchTypeEnum, UserResolvers} from '../resolverTypes'
+
+const getEmptyConnection = () => ({
+  pageInfo: {
+    hasNextPage: false,
+    hasPreviousPage: false,
+    endCursor: null,
+    startCursor: null
+  },
+  edges: []
+})
 
 const decodeCursor = (after: string | null | undefined, type: SearchTypeEnum) => {
   if (!after) return null
@@ -131,12 +145,14 @@ export const search: NonNullable<UserResolvers['search']> = async (
         .slice(0, first)
     }
   }
+  if (!isEmbedderEnabled()) return getEmptyConnection()
   const queryVector = await publishToEmbedder({
     jobType: 'userQuery:start',
     dataLoader,
     userId: viewerId,
     data: getUserQueryJobData(query)
   })
+  if (!queryVector) return getEmptyConnection()
   if (queryVector instanceof Error) {
     throw new GraphQLError('Error calling search')
   }
